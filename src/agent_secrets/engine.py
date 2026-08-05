@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .models import AccessPolicy, AuditEntry, SecretMeta, SecretStatus, SecretType
+from .generator import generate as generate_secret
+from .models import (
+    AccessPolicy, AuditEntry, ExpiryAlert, GeneratedSecret,
+    RotationPolicy, SecretMeta, SecretStatus, SecretType, VersionInfo,
+)
 from .storage import Vault, VaultError
 
 
@@ -96,6 +100,85 @@ class SecretsEngine:
     def stats(self) -> dict[str, Any]:
         return self.vault.get_stats()
 
+    # ---- Secret Versioning ----
+
+    def get_versions(self, name: str) -> list[VersionInfo]:
+        """Get version history for a secret."""
+        return self.vault.get_versions(name)
+
+    def get_version_value(self, name: str, version: int) -> str:
+        """Retrieve the value of a specific historical version."""
+        return self.vault.get_version_value(name, version)
+
+    def rollback_version(self, name: str, version: int) -> SecretMeta:
+        """Roll back to a previous version's value (creates a new version)."""
+        return self.vault.rollback_version(name, version)
+
+    def delete_version(self, name: str, version: int) -> bool:
+        """Delete a historical version (not the current one)."""
+        return self.vault.delete_version(name, version)
+
+    # ---- Auto-Expiration / TTL ----
+
+    def expire_secrets(self) -> list[SecretMeta]:
+        """Sweep: mark all secrets whose expires_at has passed as expired."""
+        return self.vault.expire_secrets()
+
+    def check_expiry(
+        self, secret_name: Optional[str] = None, within_hours: float = 24,
+    ) -> list[ExpiryAlert]:
+        """Check expiry status of secrets without mutating state."""
+        return self.vault.check_expiry(secret_name, within_hours)
+
+    # ---- Rotation Scheduling ----
+
+    def set_rotation_policy(
+        self, secret_name: str, interval_days: int, auto_rotate: bool = False,
+    ) -> RotationPolicy:
+        """Create or update a rotation policy for a secret."""
+        return self.vault.set_rotation_policy(secret_name, interval_days, auto_rotate)
+
+    def get_rotation_policy(self, secret_name: str) -> Optional[RotationPolicy]:
+        """Get rotation policy for a secret, or None."""
+        return self.vault.get_rotation_policy(secret_name)
+
+    def list_rotation_policies(self) -> list[RotationPolicy]:
+        """List all rotation policies."""
+        return self.vault.list_rotation_policies()
+
+    def delete_rotation_policy(self, secret_name: str) -> bool:
+        """Delete a rotation policy."""
+        return self.vault.delete_rotation_policy(secret_name)
+
+    def check_rotation_due(self, secret_name: Optional[str] = None) -> list[dict[str, Any]]:
+        """Check which secrets are due for rotation."""
+        return self.vault.check_rotation_due(secret_name)
+
+    # ---- Secret Generator ----
+
+    def generate(
+        self, kind: str = "password", length: Optional[int] = None, **kwargs,
+    ) -> GeneratedSecret:
+        """Generate a strong secret value (password, api_key, token, passphrase, uuid)."""
+        return generate_secret(kind=kind, length=length, **kwargs)
+
+    def generate_and_store(
+        self, name: str, kind: str = "password", length: Optional[int] = None,
+        description: str = "", tags: Optional[list[str]] = None,
+        expires_at: Optional[str] = None, **kwargs,
+    ) -> tuple[GeneratedSecret, SecretMeta]:
+        """Generate a strong secret and store it atomically.
+
+        Returns both the generated secret (with value + entropy) and the stored metadata.
+        """
+        gen = generate_secret(kind=kind, length=length, **kwargs)
+        meta = self.store(
+            name, gen.value, type=gen.type.value,
+            description=description, tags=tags, expires_at=expires_at,
+        )
+        gen.name = name
+        return gen, meta
+
     def batch_store(self, secrets: dict[str, str], type: str = "other",
                     description: str = "", tags: Optional[list[str]] = None) -> list[SecretMeta]:
         """Store multiple secrets at once."""
@@ -109,6 +192,28 @@ class SecretsEngine:
                 meta = self.update(name, value)
                 results.append(meta)
         return results
+
+    # ---- Auto-Rotation Execution ----
+
+    def run_auto_rotation(self, generator_fn=None) -> list[dict[str, Any]]:
+        """Execute auto-rotation for all due secrets with auto_rotate enabled."""
+        return self.vault.run_auto_rotation(generator_fn)
+
+    # ---- Secret Strength Auditing ----
+
+    def audit_strength(self, min_entropy: float = 60.0) -> list[dict[str, Any]]:
+        """Audit the strength of all stored secrets."""
+        return self.vault.audit_strength(min_entropy)
+
+    # ---- Vault Backup / Restore ----
+
+    def backup(self) -> dict[str, Any]:
+        """Export the entire vault as an encrypted backup dict."""
+        return self.vault.backup()
+
+    def restore(self, data: dict[str, Any], mode: str = "merge") -> dict[str, Any]:
+        """Restore vault from a backup dict."""
+        return self.vault.restore(data, mode)
 
     def export_metadata(self) -> dict[str, Any]:
         """Export all secret metadata (no values) for backup/inspection."""

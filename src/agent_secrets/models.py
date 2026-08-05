@@ -73,6 +73,49 @@ class VaultStats(BaseModel):
     active_secrets: int = 0
     rotated_secrets: int = 0
     revoked_secrets: int = 0
+    expired_secrets: int = 0
     total_accesses: int = 0
     total_policies: int = 0
+    total_versions: int = 0
+    total_rotation_policies: int = 0
     audit_entries: int = 0
+
+
+class VersionInfo(BaseModel):
+    """A historical version of a secret's value."""
+    id: str
+    secret_id: str
+    secret_name: str = ""
+    version: int
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    is_current: bool = False
+
+
+class RotationPolicy(BaseModel):
+    """Rotation schedule policy for a secret."""
+    id: str
+    secret_name: str
+    interval_days: int
+    last_rotated_at: Optional[str] = None
+    next_rotation_due: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    auto_rotate: bool = False
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class ExpiryAlert(BaseModel):
+    """An expiry status report for a single secret."""
+    secret_name: str
+    secret_id: str
+    status: str  # "expired", "expiring_soon", "active", "no_expiry"
+    expires_at: Optional[str] = None
+    hours_remaining: Optional[float] = None
+    message: str = ""
+
+
+class GeneratedSecret(BaseModel):
+    """Result of a secret generation operation."""
+    name: str = ""
+    value: str
+    type: SecretType = SecretType.OTHER
+    entropy_bits: float = 0.0
+    strength: str = "unknown"  # weak, fair, strong, very_strong

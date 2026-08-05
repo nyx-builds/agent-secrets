@@ -1,7 +1,7 @@
 [project]
 name = "agent-secrets"
-version = "0.1.0"
-description = "Encrypted secrets management MCP server for AI agents — store, retrieve, rotate, and audit API keys, tokens, and credentials"
+version = "0.2.0"
+description = "Encrypted secrets management MCP server for AI agents — store, retrieve, rotate, audit, auto-rotate, backup, and restore API keys, tokens, and credentials"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
