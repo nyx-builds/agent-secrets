@@ -4,7 +4,7 @@ Encrypted secrets management MCP server for AI agents. Store, retrieve, rotate, 
 
 ## Why
 
-AI agents need access to API keys, tokens, and credentials. Hardcoding them or passing via env vars is insecure and unmanageable at scale. `agent-secrets` provides a single encrypted vault with audit trails, access policies, versioning, expiration, rotation scheduling, auto-rotation, strength auditing, and backup/restore — exposed as **30 MCP tools** any agent can call.
+AI agents need access to API keys, tokens, and credentials. Hardcoding them or passing via env vars is insecure and unmanageable at scale. `agent-secrets` provides a single encrypted vault with audit trails, access policies, versioning, expiration, rotation scheduling, auto-rotation, strength auditing, and backup/restore — exposed as **43 MCP tools** any agent can call.
 
 ## Features
 
@@ -23,6 +23,12 @@ AI agents need access to API keys, tokens, and credentials. Hardcoding them or p
 - **Secret strength auditing**: decrypt and analyze entropy of all stored secrets. Flag weak secrets below a configurable entropy threshold.
 - **Vault backup/restore**: export the entire vault (encrypted values stay encrypted) as JSON. Restore in merge or replace mode. Same key required for decryption.
 - **CSPRNG secret generator**: generate strong passwords, API keys, tokens, passphrases, and UUIDs with entropy estimation and strength classification.
+
+### v0.3.0 — Zero-Exposure Access
+- **Read-once secrets**: values cryptographically destroyed after first read (ciphertext + all versions overwritten). `get_secret` refuses read-once secrets; `consume_secret` is the explicit, intentional path.
+- **Secret leases**: time-boxed, use-limited, revocable access tokens (`asl_...`) — hand a token to a subprocess instead of the raw secret.
+- **Vault-side templates**: render `{{secret.NAME}}` placeholders inside the vault; plaintext never enters agent context until render time.
+- **Secret redaction**: scan any outgoing text for known secret values and replace with `[REDACTED:name]` before sharing.
 
 ## Quick start
 
@@ -62,7 +68,7 @@ agent-secrets backup import vault-backup.json --mode merge
 agent-secrets serve --db ~/.agent-secrets/vault.db
 ```
 
-## MCP tools (30)
+## MCP tools (43)
 
 ### Core Operations (14)
 | Tool | Description |
@@ -118,11 +124,54 @@ agent-secrets serve --db ~/.agent-secrets/vault.db
 | `backup_vault` | Export entire vault as encrypted JSON backup |
 | `restore_vault` | Restore from backup (merge or replace mode) |
 
+### Zero-Exposure Access (13) — NEW in v0.3.0
+| Tool | Description |
+|------|-------------|
+| `store_secret_read_once` | Store a secret that self-destructs after its first read |
+| `consume_secret` | Explicitly consume a read-once secret (get_secret refuses them) |
+| `grant_lease` | Grant a time-boxed, revocable lease token (`asl_...`) for a secret |
+| `redeem_lease` | Redeem a lease token for the value (single-use by default) |
+| `revoke_lease` | Kill a lease immediately, before expiry |
+| `extend_lease` | Renew an active lease — push its expiry out (Vault-style renewal; never shortens) |
+| `list_leases` | List leases (filter by secret, status) |
+| `expire_leases` | Sweep overdue active leases to expired |
+| `render_template` | Render `{{secret.NAME}}` placeholders vault-side (adhoc text or saved template) |
+| `redact_text` | Scan text for leaked secret values, replace with `[REDACTED:name]` |
+| `create_template` | Create a reusable secret-substitution template |
+| `list_templates` | List saved templates |
+| `delete_template` | Delete a template |
+
+## v0.3.0 — Zero-Exposure Access
+
+The theme of v0.3.0: **secret values should only exist where they are actually needed.**
+
+1. **Read-once secrets** — store enrollment tokens, OTPs, recovery codes that are
+   cryptographically destroyed (ciphertext + all versions overwritten) on first read.
+   The MCP `get_secret` tool *refuses* read-once secrets and points the caller at
+   `consume_secret`, so an agent can never accidentally burn a one-time token by
+   just "checking" it. `engine.get_meta()` inspects status without consuming.
+
+2. **Secret leases** — time-boxed (`ttl_seconds`), use-limited (`max_uses`), revocable
+   access tokens (`asl_...`). Hand a lease to a subprocess or another agent instead of
+   the raw value; revoke it any time, or **renew** it with `extend_lease` when a task
+   runs long (new expiry = later of now/current expiry + added seconds — renewal never
+   shortens a lease; only active leases are renewable). Every grant/redeem/revoke/renew
+   is audited.
+
+3. **Templates** — store config skeletons like
+   `postgres://admin:{{secret.db-password}}@{{secret.db-host}}:5432/prod` and render
+   them vault-side. The plaintext never touches agent context until render time, and
+   render is audited without recording rendered values.
+
+4. **Redaction** — the safety net. Scan any text for known secret *values* and replace
+   them with `[REDACTED:name]` before the text leaves your control (logs, tickets,
+   model prompts). Revoked and consumed secrets are excluded from scanning.
+
 ## Architecture
 
 ```
 ┌──────────────────────────────────────────────┐
-│  MCP Server (30 tools) / CLI                 │
+│  MCP Server (43 tools) / CLI                 │
 ├──────────────────────────────────────────────┤
 │  SecretsEngine (business logic)              │
 ├──────────────────────────────────────────────┤
@@ -132,12 +181,12 @@ agent-secrets serve --db ~/.agent-secrets/vault.db
 ```
 
 - **Encryption**: Fernet symmetric encryption (AES-128-CBC + HMAC-SHA256). Master key derived via PBKDF2HMAC (480,000 iterations).
-- **Storage**: SQLite with WAL mode for concurrent reads. Five tables: secrets, audit_log, policies, secret_versions, rotation_policies.
+- **Storage**: SQLite with WAL mode for concurrent reads. Eight tables: secrets, audit_log, policies, secret_versions, rotation_policies, leases, templates (+ lease audit in audit_log).
 - **Generator**: Uses Python's `secrets` module (CSPRNG) for all generation. Includes curated EFF-style word list for passphrases.
 
 ## Test coverage
 
-220 tests covering storage, engine, server, versioning, expiry, rotation, auto-rotation, strength auditing, backup/restore, and the generator.
+300 tests covering storage, engine, server, versioning, expiry, rotation, auto-rotation, strength auditing, backup/restore, the generator, read-once destruction (including direct-DB recovery attempts), leases, templates, and redaction.
 
 ## License
 

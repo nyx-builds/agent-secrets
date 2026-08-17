@@ -36,7 +36,7 @@ class TestBackup:
         """Backup should have the correct format marker."""
         data = populated_engine.backup()
         assert data["format"] == "agent-secrets-backup"
-        assert data["version"] == 1
+        assert data["version"] == 2
 
     def test_backup_secret_count(self, populated_engine):
         """Backup should report correct secret count."""

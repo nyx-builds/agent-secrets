@@ -15,7 +15,7 @@ def server(tmp_path):
 
 class TestToolDefinitions:
     def test_tool_count(self):
-        assert len(TOOL_DEFINITIONS) == 30
+        assert len(TOOL_DEFINITIONS) == 43
 
     def test_tool_names(self):
         names = [t["name"] for t in TOOL_DEFINITIONS]
@@ -37,6 +37,13 @@ class TestToolDefinitions:
             # v0.2.0 — Auto-Rotation, Audit, Backup (4)
             "run_auto_rotation", "audit_strength",
             "backup_vault", "restore_vault",
+            # v0.3.0 — Zero-Exposure Access (13)
+            "store_secret_read_once", "consume_secret",
+            "grant_lease", "redeem_lease", "revoke_lease", "extend_lease",
+            "list_leases",
+            "expire_leases",
+            "render_template", "redact_text",
+            "create_template", "list_templates", "delete_template",
         ]
         assert names == expected
 

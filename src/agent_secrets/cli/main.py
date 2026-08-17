@@ -484,6 +484,11 @@ def audit_strength_cmd(ctx, min_entropy, weak_only):
 
 
 @cli.group()
+def lease():
+    """Zero-exposure secret leases (time-boxed, revocable access tokens)."""
+
+
+@cli.group()
 def backup():
     """Vault backup and restore."""
 
@@ -615,6 +620,238 @@ def generate_uuid_cmd(ctx, no_dashes):
     gen = engine.generate(kind="uuid", dashes=not no_dashes)
     console.print(f"[yellow]{gen.value}[/]")
     console.print(f"  [dim]Entropy: {gen.entropy_bits} bits ({gen.strength})[/]")
+
+
+# ---- v0.3.0: Zero-Exposure Access ----
+
+@cli.command(name="store-read-once")
+@click.argument("name")
+@click.option("--value", prompt=True, hide_input=True, help="Secret value (destroyed after first read)")
+@click.option("--type", "stype", default="other", help="Secret type")
+@click.option("--description", "-d", default="", help="Description")
+@click.option("--tag", "-t", multiple=True, help="Tags")
+@click.pass_context
+def store_read_once(ctx, name, value, stype, description, tag):
+    """Store a secret that self-destructs after its first read."""
+    engine = _get_engine(ctx)
+    try:
+        meta = engine.store(name, value, type=stype, description=description,
+                            tags=list(tag), read_once=True)
+        console.print(f"[green]✓[/] Stored read-once secret '{meta.name}' — "
+                      f"value will be [red]destroyed[/] after first read")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@lease.command(name="grant")
+@click.argument("secret_name")
+@click.option("--ttl", default=300, type=int, help="Lease lifetime in seconds (default 300)")
+@click.option("--max-uses", default=1, type=int, help="Max redemptions (default 1)")
+@click.option("--actor", default="agent", help="Actor identity for audit")
+@click.option("--purpose", "-p", default="", help="Purpose note (audited)")
+@click.pass_context
+def lease_grant(ctx, secret_name, ttl, max_uses, actor, purpose):
+    """Grant a time-boxed, revocable lease token for a secret."""
+    engine = _get_engine(ctx)
+    try:
+        lease_obj = engine.grant_lease(secret_name, ttl_seconds=ttl, max_uses=max_uses,
+                                       actor=actor, purpose=purpose)
+        console.print(f"[green]✓[/] Lease granted for '{lease_obj.secret_name}'")
+        console.print(f"  [yellow]Token: {lease_obj.token}[/]")
+        console.print(f"  Expires: {lease_obj.expires_at}  Uses: {lease_obj.uses}/{lease_obj.max_uses}")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@lease.command(name="redeem")
+@click.argument("token")
+@click.option("--show", is_flag=True, help="Show the redeemed value")
+@click.pass_context
+def lease_redeem(ctx, token, show):
+    """Redeem a lease token for the secret value."""
+    engine = _get_engine(ctx)
+    try:
+        value, lease_obj = engine.redeem_lease(token)
+        if show:
+            console.print(f"[yellow]{value}[/]")
+        else:
+            console.print(f"[green]✓[/] Lease redeemed (use --show to view value)")
+        console.print(f"  Secret: {lease_obj.secret_name}  Uses: {lease_obj.uses}/{lease_obj.max_uses}")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@lease.command(name="revoke")
+@click.argument("token")
+@click.pass_context
+def lease_revoke(ctx, token):
+    """Revoke a lease immediately."""
+    engine = _get_engine(ctx)
+    try:
+        lease_obj = engine.revoke_lease(token)
+        console.print(f"[red]✓[/] Revoked lease for '{lease_obj.secret_name}'")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@lease.command(name="extend")
+@click.argument("token")
+@click.option("--seconds", "-s", default=300, type=int,
+              help="Seconds to add to the lease expiry (default 300)")
+@click.pass_context
+def lease_extend(ctx, token, seconds):
+    """Renew an active lease — push its expiry out."""
+    engine = _get_engine(ctx)
+    try:
+        lease_obj = engine.extend_lease(token, add_seconds=seconds)
+        console.print(
+            f"[green]✓[/] Extended lease for '{lease_obj.secret_name}' — "
+            f"now expires {lease_obj.expires_at[:19]}")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@lease.command(name="list")
+@click.option("--secret", "-s", default=None, help="Filter by secret name")
+@click.option("--status", default=None, help="Filter by status")
+@click.pass_context
+def lease_list(ctx, secret, status):
+    """List leases (tokens are never shown)."""
+    engine = _get_engine(ctx)
+    leases = engine.list_leases(secret_name=secret, status=status)
+
+    table = Table(title="Secret Leases")
+    table.add_column("ID", style="dim")
+    table.add_column("Secret", style="cyan")
+    table.add_column("Status")
+    table.add_column("Uses", justify="right")
+    table.add_column("Expires", style="yellow")
+    table.add_column("Purpose", style="dim")
+
+    status_colors = {"active": "green", "redeemed": "blue", "expired": "dim", "revoked": "red"}
+    for l in leases:
+        color = status_colors.get(l.status.value, "white")
+        table.add_row(l.id[:8], l.secret_name, f"[{color}]{l.status.value}[/]",
+                      f"{l.uses}/{l.max_uses}", l.expires_at[:19], l.purpose)
+    console.print(table)
+
+
+@lease.command(name="sweep")
+@click.pass_context
+def lease_sweep(ctx):
+    """Expire all overdue active leases."""
+    engine = _get_engine(ctx)
+    expired = engine.expire_leases()
+    if expired:
+        for l in expired:
+            console.print(f"[yellow]⌛ Expired lease {l.id[:8]} ('{l.secret_name}')")
+        console.print(f"[yellow]Swept {len(expired)} lease(s)[/]")
+    else:
+        console.print("[green]✓ No leases to expire[/]")
+
+
+@cli.group()
+def template():
+    """Reusable {{secret.NAME}} templates rendered vault-side."""
+
+
+@template.command(name="create")
+@click.argument("name")
+@click.option("--body", "-b", required=True, help="Template body with {{secret.NAME}} placeholders")
+@click.option("--description", "-d", default="", help="Description")
+@click.pass_context
+def template_create(ctx, name, body, description):
+    """Create a reusable template."""
+    engine = _get_engine(ctx)
+    try:
+        t = engine.create_template(name, body, description=description)
+        console.print(f"[green]✓[/] Created template '{t.name}'")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@template.command(name="list")
+@click.pass_context
+def template_list(ctx):
+    """List all templates."""
+    engine = _get_engine(ctx)
+    templates = engine.list_templates()
+
+    table = Table(title="Templates")
+    table.add_column("Name", style="cyan")
+    table.add_column("Renders", justify="right")
+    table.add_column("Last Rendered", style="dim")
+    table.add_column("Description", style="dim")
+    for t in templates:
+        table.add_row(t.name, str(t.render_count),
+                      (t.last_rendered_at or "-")[:19], t.description)
+    console.print(table)
+
+
+@template.command(name="render")
+@click.option("--name", "-n", default=None, help="Render a stored template by name")
+@click.option("--text", "-t", default=None, help="Render ad-hoc text")
+@click.option("--keep-placeholders", is_flag=True, help="Keep unresolved placeholders")
+@click.pass_context
+def template_render(ctx, name, text, keep_placeholders):
+    """Render {{secret.NAME}} placeholders vault-side."""
+    engine = _get_engine(ctx)
+    if not name and not text:
+        console.print("[red]✗ Provide --name or --text[/]")
+        return
+    try:
+        result = engine.render(text=text, template_name=name,
+                               keep_placeholders=keep_placeholders)
+        console.print(result.rendered)
+        meta_bits = [f"used: {', '.join(result.secrets_used) or 'none'}"]
+        if result.missing_secrets:
+            meta_bits.append(f"[red]missing: {', '.join(result.missing_secrets)}[/]")
+        console.print(f"  [dim]{' | '.join(meta_bits)}[/]")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@template.command(name="delete")
+@click.argument("name")
+@click.pass_context
+def template_delete(ctx, name):
+    """Delete a template."""
+    engine = _get_engine(ctx)
+    try:
+        engine.delete_template(name)
+        console.print(f"[red]✓ Deleted template '{name}'[/]")
+    except VaultError as e:
+        console.print(f"[red]✗ {e}[/]")
+
+
+@cli.command(name="redact")
+@click.argument("input_file", required=False, type=click.Path(exists=True))
+@click.option("--text", "-t", default=None, help="Text to redact (instead of file)")
+@click.option("--output", "-o", default="-", help="Output file (default: stdout)")
+@click.pass_context
+def redact_cmd(ctx, input_file, text, output):
+    """Strip known secret values from text before sharing it."""
+    engine = _get_engine(ctx)
+    if text is None and input_file:
+        with open(input_file) as f:
+            text = f.read()
+    if text is None:
+        console.print("[red]✗ Provide a file argument or --text[/]")
+        return
+
+    result = engine.redact(text)
+    if result.found_count:
+        for ph, sname in result.placeholders.items():
+            console.print(f"[yellow]⚠ Redacted '{sname}'[/]  [dim]{ph}[/]")
+    else:
+        console.print("[green]✓ No secret values found in text[/]")
+    out_text = result.clean_text
+    if output == "-":
+        console.print(out_text)
+    else:
+        with open(output, "w") as f:
+            f.write(out_text)
+        console.print(f"[green]✓[/] Redacted text written to '{output}'")
 
 
 if __name__ == "__main__":

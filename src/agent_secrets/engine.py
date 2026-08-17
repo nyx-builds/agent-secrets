@@ -5,8 +5,9 @@ from typing import Any, Optional
 
 from .generator import generate as generate_secret
 from .models import (
-    AccessPolicy, AuditEntry, ExpiryAlert, GeneratedSecret,
-    RotationPolicy, SecretMeta, SecretStatus, SecretType, VersionInfo,
+    AccessPolicy, AuditEntry, ExpiryAlert, GeneratedSecret, Lease,
+    RedactionResult, RenderResult, RotationPolicy, SecretMeta, SecretStatus,
+    SecretType, Template, VersionInfo,
 )
 from .storage import Vault, VaultError
 
@@ -20,18 +21,23 @@ class SecretsEngine:
     def store(
         self, name: str, value: str, type: str = "other",
         description: str = "", tags: Optional[list[str]] = None,
-        expires_at: Optional[str] = None,
+        expires_at: Optional[str] = None, read_once: bool = False,
     ) -> SecretMeta:
-        """Store a new secret."""
+        """Store a new secret (optionally read-once: destroyed after first read)."""
         try:
             stype = SecretType(type)
         except ValueError:
             stype = SecretType.OTHER
-        return self.vault.store(name, value, stype, description, tags, expires_at)
+        return self.vault.store(name, value, stype, description, tags, expires_at,
+                                read_once=read_once)
 
     def get(self, name: str) -> tuple[str, SecretMeta]:
         """Retrieve a secret value + metadata."""
         return self.vault.retrieve(name)
+
+    def get_meta(self, name: str) -> SecretMeta:
+        """Fetch metadata only — never retrieves, consumes, or audits the value."""
+        return self.vault.get_meta(name)
 
     def list(self, status: Optional[str] = None) -> list[SecretMeta]:
         """List all secrets (metadata only)."""
@@ -223,3 +229,59 @@ class SecretsEngine:
             "policies": [p.model_dump(mode="json") for p in self.list_policies()],
             "stats": self.stats(),
         }
+
+    # ---- Zero-Exposure Access (v0.3.0) ----
+
+    def grant_lease(self, secret_name: str, ttl_seconds: int = 300,
+                    max_uses: int = 1, actor: str = "agent",
+                    purpose: str = "") -> Lease:
+        """Grant a time-boxed, revocable lease token for a secret."""
+        return self.vault.grant_lease(secret_name, ttl_seconds, max_uses, actor, purpose)
+
+    def redeem_lease(self, token: str, actor: str = "agent") -> tuple[str, Lease]:
+        """Redeem a lease token for the secret value (single-use by default)."""
+        return self.vault.redeem_lease(token, actor)
+
+    def revoke_lease(self, token: str, actor: str = "agent") -> Lease:
+        """Revoke a lease immediately — token becomes worthless."""
+        return self.vault.revoke_lease(token, actor)
+
+    def extend_lease(self, token: str, add_seconds: int = 300,
+                     actor: str = "agent") -> Lease:
+        """Renew an active lease — extend its expiry by ``add_seconds``."""
+        return self.vault.extend_lease(token, add_seconds, actor)
+
+    def list_leases(self, secret_name: Optional[str] = None,
+                    status: Optional[str] = None) -> list[Lease]:
+        """List leases, optionally filtered."""
+        return self.vault.list_leases(secret_name, status)
+
+    def expire_leases(self) -> list[Lease]:
+        """Sweep overdue active leases to 'expired'."""
+        return self.vault.expire_leases()
+
+    def create_template(self, name: str, body: str, description: str = "") -> Template:
+        """Create a reusable {{secret.NAME}} template."""
+        return self.vault.create_template(name, body, description)
+
+    def get_template(self, name: str) -> Template:
+        return self.vault.get_template(name)
+
+    def list_templates(self) -> list[Template]:
+        return self.vault.list_templates()
+
+    def update_template(self, name: str, body: Optional[str] = None,
+                        description: Optional[str] = None) -> Template:
+        return self.vault.update_template(name, body, description)
+
+    def delete_template(self, name: str) -> bool:
+        return self.vault.delete_template(name)
+
+    def render(self, text: Optional[str] = None, template_name: Optional[str] = None,
+               keep_placeholders: bool = False) -> RenderResult:
+        """Render {{secret.NAME}} placeholders vault-side (values never logged)."""
+        return self.vault.render(text, template_name, keep_placeholders)
+
+    def redact(self, text: str, placeholder_template: str = "[REDACTED:{{name}}]") -> RedactionResult:
+        """Strip known secret values from text before sharing it."""
+        return self.vault.redact(text, placeholder_template)

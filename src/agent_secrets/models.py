@@ -24,6 +24,7 @@ class SecretStatus(str, enum.Enum):
     ROTATED = "rotated"
     REVOKED = "revoked"
     EXPIRED = "expired"
+    CONSUMED = "consumed"  # read-once secret that has been read
 
 
 class SecretMeta(BaseModel):
@@ -41,6 +42,7 @@ class SecretMeta(BaseModel):
     expires_at: Optional[str] = None
     rotated_from: Optional[str] = None  # previous secret id
     rotation_count: int = 0
+    read_once: bool = False  # if True, the value is destroyed after first read
 
 
 class AuditEntry(BaseModel):
@@ -74,10 +76,16 @@ class VaultStats(BaseModel):
     rotated_secrets: int = 0
     revoked_secrets: int = 0
     expired_secrets: int = 0
+    consumed_secrets: int = 0
+    read_once_secrets: int = 0
     total_accesses: int = 0
     total_policies: int = 0
     total_versions: int = 0
     total_rotation_policies: int = 0
+    total_leases: int = 0
+    active_leases: int = 0
+    total_templates: int = 0
+    total_renders: int = 0
     audit_entries: int = 0
 
 
@@ -119,3 +127,67 @@ class GeneratedSecret(BaseModel):
     type: SecretType = SecretType.OTHER
     entropy_bits: float = 0.0
     strength: str = "unknown"  # weak, fair, strong, very_strong
+
+
+class LeaseStatus(str, enum.Enum):
+    ACTIVE = "active"
+    REDEEMED = "redeemed"  # fully used (uses reached max_uses)
+    RELEASED = "released"
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+
+
+class Lease(BaseModel):
+    """A time-boxed, revocable grant to access a secret.
+
+    Enables zero-exposure workflows: instead of the agent holding a plaintext
+    secret in its context forever, it mints a lease token that can be redeemed
+    exactly once for the secret value, and expires automatically.
+    """
+    id: str
+    token: str
+    secret_name: str
+    secret_id: str
+    status: LeaseStatus = LeaseStatus.ACTIVE
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    expires_at: str
+    redeemed_at: Optional[str] = None
+    redeemed: bool = False
+    max_uses: int = 1
+    uses: int = 0
+    actor: str = "agent"
+    purpose: str = ""
+
+
+class Template(BaseModel):
+    """A reusable text template with {{secret.NAME}} placeholders.
+
+    Templates let agents produce configured artifacts (connection strings,
+    config files, auth headers) WITHOUT the raw secret values ever entering
+    the model context — values are substituted vault-side.
+    """
+    id: str
+    name: str
+    body: str
+    description: str = ""
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    last_rendered_at: Optional[str] = None
+    render_count: int = 0
+
+
+class RenderResult(BaseModel):
+    """Result of rendering a template (or ad-hoc text) vault-side."""
+    rendered: str
+    template_name: Optional[str] = None
+    secrets_used: list[str] = Field(default_factory=list)
+    missing_secrets: list[str] = Field(default_factory=list)
+    redacted: bool = False
+
+
+class RedactionResult(BaseModel):
+    """Result of scanning text for known secret values."""
+    clean_text: str
+    found_count: int = 0
+    found_secrets: list[str] = Field(default_factory=list)  # secret names found
+    placeholders: dict[str, str] = Field(default_factory=dict)  # placeholder -> secret name

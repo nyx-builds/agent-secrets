@@ -9,9 +9,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
+import secrets as secrets_module
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -20,8 +22,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .models import (
-    AccessPolicy, AuditEntry, ExpiryAlert, RotationPolicy,
-    SecretMeta, SecretStatus, SecretType, VersionInfo,
+    AccessPolicy, AuditEntry, ExpiryAlert, Lease, LeaseStatus, RedactionResult,
+    RenderResult, RotationPolicy, SecretMeta, SecretStatus, SecretType,
+    Template, VersionInfo,
 )
 
 
@@ -134,7 +137,41 @@ class Vault:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_rotation_secret ON rotation_policies(secret_name);
+
+                CREATE TABLE IF NOT EXISTS leases (
+                    id TEXT PRIMARY KEY,
+                    token TEXT UNIQUE NOT NULL,
+                    secret_id TEXT NOT NULL,
+                    secret_name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    redeemed_at TEXT,
+                    max_uses INTEGER NOT NULL DEFAULT 1,
+                    uses INTEGER NOT NULL DEFAULT 0,
+                    actor TEXT DEFAULT 'agent',
+                    purpose TEXT DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_leases_token ON leases(token);
+                CREATE INDEX IF NOT EXISTS idx_leases_secret_id ON leases(secret_id);
+                CREATE INDEX IF NOT EXISTS idx_leases_status ON leases(status);
+
+                CREATE TABLE IF NOT EXISTS templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT UNIQUE NOT NULL,
+                    body TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_rendered_at TEXT,
+                    render_count INTEGER DEFAULT 0
+                );
             """)
+            # v0.3.0 migration: read_once column (no-op if already present)
+            try:
+                conn.execute("ALTER TABLE secrets ADD COLUMN read_once INTEGER DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass  # column already exists
 
     def _encrypt(self, value: str) -> str:
         return self._fernet.encrypt(value.encode()).decode()
@@ -161,7 +198,7 @@ class Vault:
 
     def store(self, name: str, value: str, type: SecretType = SecretType.OTHER,
               description: str = "", tags: Optional[list[str]] = None,
-              expires_at: Optional[str] = None) -> SecretMeta:
+              expires_at: Optional[str] = None, read_once: bool = False) -> SecretMeta:
         sid = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         encrypted = self._encrypt(value)
@@ -170,10 +207,10 @@ class Vault:
                 conn.execute(
                     """INSERT INTO secrets
                        (id, name, type, status, description, tags, encrypted_value,
-                        created_at, updated_at, accessed_count, rotation_count, expires_at)
-                       VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, 0, ?)""",
+                        created_at, updated_at, accessed_count, rotation_count, expires_at, read_once)
+                       VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, 0, ?, ?)""",
                     (sid, name, type.value, description, json.dumps(tags or []),
-                     encrypted, now, now, expires_at),
+                     encrypted, now, now, expires_at, int(read_once)),
                 )
                 # Version 1
                 vid = str(uuid.uuid4())
@@ -182,14 +219,16 @@ class Vault:
                        VALUES (?, ?, 1, ?, ?, 1)""",
                     (vid, sid, encrypted, now),
                 )
-                self._write_audit(conn, sid, name, "created")
+                self._write_audit(conn, sid, name, "created",
+                                  extra_meta={"read_once": read_once})
         except sqlite3.IntegrityError:
             raise VaultError(f"Secret '{name}' already exists")
 
         return SecretMeta(id=sid, name=name, type=type, status=SecretStatus.ACTIVE,
                           description=description, tags=tags or [], created_at=now,
                           updated_at=now, accessed_at=None, accessed_count=0,
-                          expires_at=expires_at, rotated_from=None, rotation_count=0)
+                          expires_at=expires_at, rotated_from=None, rotation_count=0,
+                          read_once=read_once)
 
     def retrieve(self, name: str, actor: str = "agent") -> tuple[str, SecretMeta]:
         with self._get_conn() as conn:
@@ -198,17 +237,51 @@ class Vault:
                 raise VaultError(f"Secret '{name}' not found")
             if row["status"] == SecretStatus.REVOKED.value:
                 raise VaultError(f"Secret '{name}' is revoked")
+            if row["status"] == SecretStatus.CONSUMED.value:
+                raise VaultError(f"Secret '{name}' is a read-once secret that has already been consumed")
             value = self._decrypt(row["encrypted_value"])
             now = datetime.now(timezone.utc).isoformat()
-            conn.execute(
-                "UPDATE secrets SET accessed_at = ?, accessed_count = accessed_count + 1 WHERE id = ?",
-                (now, row["id"]),
-            )
-            self._write_audit(conn, row["id"], name, "accessed", actor=actor)
+            read_once = bool(row["read_once"])
+            if read_once:
+                # Destroy the value: overwrite ciphertext and version history,
+                # then mark consumed. The value is unrecoverable afterwards.
+                destroyed = self._encrypt("")
+                conn.execute(
+                    "UPDATE secrets SET status = ?, updated_at = ?, encrypted_value = ? WHERE id = ?",
+                    (SecretStatus.CONSUMED.value, now, destroyed, row["id"]),
+                )
+                conn.execute(
+                    "UPDATE secret_versions SET encrypted_value = ? WHERE secret_id = ?",
+                    (destroyed, row["id"]),
+                )
+                self._write_audit(conn, row["id"], name, "consumed", actor=actor,
+                                  extra_meta={"note": "read-once secret value destroyed after read"})
+            else:
+                conn.execute(
+                    "UPDATE secrets SET accessed_at = ?, accessed_count = accessed_count + 1 WHERE id = ?",
+                    (now, row["id"]),
+                )
+                self._write_audit(conn, row["id"], name, "accessed", actor=actor)
             meta = self._row_to_meta(dict(row))
             meta.accessed_at = now
             meta.accessed_count += 1
+            meta.updated_at = now
+            if read_once:
+                meta.status = SecretStatus.CONSUMED
             return value, meta
+
+    def get_meta(self, name: str) -> SecretMeta:
+        """Fetch metadata for a secret WITHOUT retrieving or consuming its value.
+
+        Unlike ``retrieve()`` this never increments access counters, never
+        destroys read-once values, and works on consumed secrets (metadata
+        survives; the value does not).
+        """
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM secrets WHERE name = ?", (name,)).fetchone()
+            if not row:
+                raise VaultError(f"Secret '{name}' not found")
+            return self._row_to_meta(dict(row))
 
     def list_secrets(self, include_status: Optional[list[str]] = None) -> list[SecretMeta]:
         with self._get_conn() as conn:
@@ -424,10 +497,16 @@ class Vault:
             rotated = conn.execute("SELECT COUNT(*) as c FROM secrets WHERE rotation_count > 0").fetchone()["c"]
             revoked = conn.execute("SELECT COUNT(*) as c FROM secrets WHERE status = 'revoked'").fetchone()["c"]
             expired = conn.execute("SELECT COUNT(*) as c FROM secrets WHERE status = 'expired'").fetchone()["c"]
+            consumed = conn.execute("SELECT COUNT(*) as c FROM secrets WHERE status = 'consumed'").fetchone()["c"]
+            read_once_count = conn.execute("SELECT COUNT(*) as c FROM secrets WHERE read_once = 1").fetchone()["c"]
             total_accesses = conn.execute("SELECT COALESCE(SUM(accessed_count), 0) as c FROM secrets").fetchone()["c"]
             total_policies = conn.execute("SELECT COUNT(*) as c FROM policies").fetchone()["c"]
             total_versions = conn.execute("SELECT COUNT(*) as c FROM secret_versions").fetchone()["c"]
             total_rotation = conn.execute("SELECT COUNT(*) as c FROM rotation_policies").fetchone()["c"]
+            total_leases = conn.execute("SELECT COUNT(*) as c FROM leases").fetchone()["c"]
+            active_leases = conn.execute("SELECT COUNT(*) as c FROM leases WHERE status = 'active'").fetchone()["c"]
+            total_templates = conn.execute("SELECT COUNT(*) as c FROM templates").fetchone()["c"]
+            total_renders = conn.execute("SELECT COALESCE(SUM(render_count), 0) as c FROM templates").fetchone()["c"]
             audit_count = conn.execute("SELECT COUNT(*) as c FROM audit_log").fetchone()["c"]
             return {
                 "total_secrets": total,
@@ -435,10 +514,16 @@ class Vault:
                 "rotated_secrets": rotated,
                 "revoked_secrets": revoked,
                 "expired_secrets": expired,
+                "consumed_secrets": consumed,
+                "read_once_secrets": read_once_count,
                 "total_accesses": total_accesses,
                 "total_policies": total_policies,
                 "total_versions": total_versions,
                 "total_rotation_policies": total_rotation,
+                "total_leases": total_leases,
+                "active_leases": active_leases,
+                "total_templates": total_templates,
+                "total_renders": total_renders,
                 "audit_entries": audit_count,
             }
 
@@ -888,10 +973,12 @@ class Vault:
             policies = [dict(r) for r in conn.execute("SELECT * FROM policies").fetchall()]
             versions = [dict(r) for r in conn.execute("SELECT * FROM secret_versions").fetchall()]
             rotation_pols = [dict(r) for r in conn.execute("SELECT * FROM rotation_policies").fetchall()]
+            leases = [dict(r) for r in conn.execute("SELECT * FROM leases").fetchall()]
+            templates = [dict(r) for r in conn.execute("SELECT * FROM templates").fetchall()]
 
         return {
             "format": "agent-secrets-backup",
-            "version": 1,
+            "version": 2,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "secret_count": len(secrets),
             "secrets": secrets,
@@ -899,6 +986,8 @@ class Vault:
             "policies": policies,
             "versions": versions,
             "rotation_policies": rotation_pols,
+            "leases": leases,
+            "templates": templates,
         }
 
     def restore(self, data: dict[str, Any], mode: str = "merge") -> dict[str, Any]:
@@ -920,6 +1009,8 @@ class Vault:
                 conn.execute("DELETE FROM policies")
                 conn.execute("DELETE FROM secret_versions")
                 conn.execute("DELETE FROM rotation_policies")
+                conn.execute("DELETE FROM leases")
+                conn.execute("DELETE FROM templates")
 
             restored_secrets = 0
             skipped_secrets = 0
@@ -937,13 +1028,14 @@ class Vault:
                     """INSERT INTO secrets
                        (id, name, type, status, description, tags, encrypted_value,
                         created_at, updated_at, accessed_at, accessed_count, expires_at,
-                        rotated_from, rotation_count)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        rotated_from, rotation_count, read_once)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (s["id"], s["name"], s.get("type", "other"), s.get("status", "active"),
                      s.get("description", ""), s.get("tags", "[]"), s["encrypted_value"],
                      s["created_at"], s["updated_at"], s.get("accessed_at"),
                      s.get("accessed_count", 0), s.get("expires_at"),
-                     s.get("rotated_from"), s.get("rotation_count", 0)),
+                     s.get("rotated_from"), s.get("rotation_count", 0),
+                     int(s.get("read_once", 0))),
                 )
                 restored_secrets += 1
 
@@ -991,6 +1083,33 @@ class Vault:
                 )
                 restored_rotation += 1
 
+            restored_leases = 0
+            for l in data.get("leases", []):
+                conn.execute(
+                    """INSERT OR IGNORE INTO leases
+                       (id, token, secret_id, secret_name, status, created_at,
+                        expires_at, redeemed_at, max_uses, uses, actor, purpose)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (l["id"], l["token"], l["secret_id"], l["secret_name"],
+                     l.get("status", "active"), l["created_at"], l["expires_at"],
+                     l.get("redeemed_at"), l.get("max_uses", 1), l.get("uses", 0),
+                     l.get("actor", "agent"), l.get("purpose", "")),
+                )
+                restored_leases += 1
+
+            restored_templates = 0
+            for t in data.get("templates", []):
+                conn.execute(
+                    """INSERT OR IGNORE INTO templates
+                       (id, name, body, description, created_at, updated_at,
+                        last_rendered_at, render_count)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (t["id"], t["name"], t["body"], t.get("description", ""),
+                     t["created_at"], t["updated_at"], t.get("last_rendered_at"),
+                     t.get("render_count", 0)),
+                )
+                restored_templates += 1
+
             restored_audit = 0
             for a in data.get("audit_log", []):
                 conn.execute(
@@ -1009,10 +1128,381 @@ class Vault:
             "restored_policies": restored_policies,
             "restored_versions": restored_versions,
             "restored_rotation_policies": restored_rotation,
+            "restored_leases": restored_leases,
+            "restored_templates": restored_templates,
             "restored_audit_entries": restored_audit,
         }
 
     # ---- Row converters ----
+
+    def _row_to_lease(self, row: dict) -> Lease:
+        return Lease(
+            id=row["id"], token=row["token"], secret_id=row["secret_id"],
+            secret_name=row["secret_name"], status=LeaseStatus(row["status"]),
+            created_at=row["created_at"], expires_at=row["expires_at"],
+            redeemed_at=row.get("redeemed_at"), redeemed=bool(row.get("redeemed_at")),
+            max_uses=row.get("max_uses", 1), uses=row.get("uses", 0),
+            actor=row.get("actor", "agent"), purpose=row.get("purpose", ""),
+        )
+
+    def _row_to_template(self, row: dict) -> Template:
+        return Template(
+            id=row["id"], name=row["name"], body=row["body"],
+            description=row.get("description", ""),
+            created_at=row["created_at"], updated_at=row["updated_at"],
+            last_rendered_at=row.get("last_rendered_at"),
+            render_count=row.get("render_count", 0),
+        )
+
+    # ---- Secret Leases (zero-exposure access) ----
+
+    _LEASE_TOKEN_PREFIX = "asl_"  # agent-secrets lease
+
+    def grant_lease(self, secret_name: str, ttl_seconds: int = 300,
+                    max_uses: int = 1, actor: str = "agent",
+                    purpose: str = "") -> Lease:
+        """Grant a time-boxed lease token that can be redeemed for a secret value.
+
+        The lease token is safe to expose in agent context — it is single-use
+        (by default), expires automatically, and can be revoked independently
+        of the underlying secret.
+        """
+        if ttl_seconds <= 0:
+            raise VaultError("ttl_seconds must be positive")
+        if max_uses <= 0:
+            raise VaultError("max_uses must be positive")
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=ttl_seconds)
+        token = self._LEASE_TOKEN_PREFIX + secrets_module.token_urlsafe(24)
+        lid = str(uuid.uuid4())
+        with self._get_conn() as conn:
+            srow = conn.execute("SELECT * FROM secrets WHERE name = ?", (secret_name,)).fetchone()
+            if not srow:
+                raise VaultError(f"Secret '{secret_name}' not found")
+            if srow["status"] not in (SecretStatus.ACTIVE.value, SecretStatus.ROTATED.value):
+                raise VaultError(
+                    f"Secret '{secret_name}' is {srow['status']} — cannot grant lease")
+            conn.execute(
+                """INSERT INTO leases (id, token, secret_id, secret_name, status,
+                   created_at, expires_at, redeemed_at, max_uses, uses, actor, purpose)
+                   VALUES (?, ?, ?, ?, 'active', ?, ?, NULL, ?, 0, ?, ?)""",
+                (lid, token, srow["id"], secret_name, now.isoformat(),
+                 expires.isoformat(), max_uses, actor, purpose),
+            )
+            self._write_audit(conn, srow["id"], secret_name, "lease_granted", actor=actor,
+                              extra_meta={"lease_id": lid, "ttl_seconds": ttl_seconds,
+                                          "max_uses": max_uses, "purpose": purpose})
+        return Lease(id=lid, token=token, secret_id=srow["id"], secret_name=secret_name,
+                     status=LeaseStatus.ACTIVE, created_at=now.isoformat(),
+                     expires_at=expires.isoformat(), redeemed_at=None, redeemed=False,
+                     max_uses=max_uses, uses=0, actor=actor, purpose=purpose)
+
+    def _lease_row(self, conn: sqlite3.Connection, token: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM leases WHERE token = ?", (token,)).fetchone()
+        if not row:
+            raise VaultError("Lease not found — unknown token")
+        return row
+
+    def redeem_lease(self, token: str, actor: str = "agent") -> tuple[str, Lease]:
+        """Redeem a lease token for the secret value.
+
+        Enforces: expiry, use-count, revocation, and underlying secret status.
+        Each redemption counts as one use; when uses reaches max_uses the lease
+        transitions to 'redeemed' (closed).
+        """
+        with self._get_conn() as conn:
+            row = self._lease_row(conn, token)
+            now = datetime.now(timezone.utc)
+            expires = datetime.fromisoformat(row["expires_at"])
+            if row["status"] == LeaseStatus.REVOKED.value:
+                raise VaultError("Lease has been revoked")
+            if row["status"] == LeaseStatus.REDEEMED.value or row["uses"] >= row["max_uses"]:
+                raise VaultError("Lease use limit reached")
+            if row["status"] == LeaseStatus.RELEASED.value:
+                raise VaultError("Lease has been released and can no longer be redeemed")
+            if row["status"] == LeaseStatus.EXPIRED.value or now >= expires:
+                if row["status"] != LeaseStatus.EXPIRED.value:
+                    conn.execute("UPDATE leases SET status = 'expired' WHERE id = ?",
+                                 (row["id"],))
+                raise VaultError("Lease has expired")
+            if row["uses"] >= row["max_uses"]:
+                raise VaultError("Lease use limit reached")
+
+            srow = conn.execute("SELECT * FROM secrets WHERE id = ?",
+                                (row["secret_id"],)).fetchone()
+            if not srow:
+                raise VaultError(f"Underlying secret for lease no longer exists")
+            if srow["status"] == SecretStatus.REVOKED.value:
+                raise VaultError(f"Secret '{row['secret_name']}' is revoked")
+            if srow["status"] == SecretStatus.CONSUMED.value:
+                raise VaultError(
+                    f"Secret '{row['secret_name']}' is a read-once secret already consumed")
+            value = self._decrypt(srow["encrypted_value"])
+
+            new_uses = row["uses"] + 1
+            closed = new_uses >= row["max_uses"]
+            conn.execute(
+                """UPDATE leases SET uses = ?, status = ?,
+                   redeemed_at = CASE WHEN ? THEN ? ELSE redeemed_at END WHERE id = ?""",
+                (new_uses, "redeemed" if closed else row["status"],
+                 1 if closed else 0, now.isoformat(), row["id"]),
+            )
+            # Read-once secrets are consumed on ANY read path, including leases
+            if bool(srow["read_once"]):
+                destroyed = self._encrypt("")
+                conn.execute(
+                    "UPDATE secrets SET status = ?, updated_at = ?, encrypted_value = ? WHERE id = ?",
+                    (SecretStatus.CONSUMED.value, now.isoformat(), destroyed, srow["id"]),
+                )
+                conn.execute(
+                    "UPDATE secret_versions SET encrypted_value = ? WHERE secret_id = ?",
+                    (destroyed, srow["id"]),
+                )
+                self._write_audit(conn, srow["id"], row["secret_name"], "consumed",
+                                  actor=actor,
+                                  extra_meta={"note": "read-once secret destroyed after lease redemption"})
+            else:
+                # Track access on the secret itself
+                conn.execute(
+                    "UPDATE secrets SET accessed_at = ?, accessed_count = accessed_count + 1 WHERE id = ?",
+                    (now.isoformat(), srow["id"]),
+                )
+            self._write_audit(conn, srow["id"], row["secret_name"], "lease_redeemed",
+                              actor=actor,
+                              extra_meta={"lease_id": row["id"], "use": new_uses,
+                                          "max_uses": row["max_uses"]})
+            lease = self._row_to_lease({**dict(row), "uses": new_uses,
+                                        "status": "redeemed" if closed else row["status"],
+                                        "redeemed_at": now.isoformat() if closed else row["redeemed_at"]})
+            return value, lease
+
+    def revoke_lease(self, token: str, actor: str = "agent") -> Lease:
+        """Revoke a lease immediately — the token becomes worthless."""
+        with self._get_conn() as conn:
+            row = self._lease_row(conn, token)
+            conn.execute("UPDATE leases SET status = 'revoked' WHERE id = ?", (row["id"],))
+            self._write_audit(conn, row["secret_id"], row["secret_name"], "lease_revoked",
+                              actor=actor, extra_meta={"lease_id": row["id"]})
+            return self._row_to_lease({**dict(row), "status": "revoked"})
+
+    def extend_lease(self, token: str, add_seconds: int = 300,
+                     actor: str = "agent") -> Lease:
+        """Renew an active lease — push its expiry out by ``add_seconds``.
+
+        Mirrors Vault's lease-renew semantics: only ACTIVE leases can be
+        renewed (revoked/redeemed/expired tokens are terminal), and the new
+        expiry is measured from the LATER of (now, current expiry) so renewing
+        an already-extended lease never shortens it.
+        """
+        if add_seconds <= 0:
+            raise VaultError("add_seconds must be positive")
+        with self._get_conn() as conn:
+            row = self._lease_row(conn, token)
+            if row["status"] != LeaseStatus.ACTIVE.value:
+                raise VaultError(
+                    f"Lease is {row['status']} — only active leases can be renewed")
+            now = datetime.now(timezone.utc)
+            current = datetime.fromisoformat(row["expires_at"])
+            base = max(now, current)
+            new_expiry = base + timedelta(seconds=add_seconds)
+            conn.execute("UPDATE leases SET expires_at = ? WHERE id = ?",
+                         (new_expiry.isoformat(), row["id"]))
+            self._write_audit(conn, row["secret_id"], row["secret_name"],
+                              "lease_extended", actor=actor,
+                              extra_meta={"lease_id": row["id"],
+                                          "add_seconds": add_seconds,
+                                          "new_expires_at": new_expiry.isoformat()})
+            return self._row_to_lease({**dict(row),
+                                       "expires_at": new_expiry.isoformat()})
+
+    def list_leases(self, secret_name: Optional[str] = None,
+                    status: Optional[str] = None) -> list[Lease]:
+        """List leases, optionally filtered by secret and status."""
+        with self._get_conn() as conn:
+            q = "SELECT * FROM leases"
+            conds, params = [], []
+            if secret_name:
+                conds.append("secret_name = ?")
+                params.append(secret_name)
+            if status:
+                conds.append("status = ?")
+                params.append(status)
+            if conds:
+                q += " WHERE " + " AND ".join(conds)
+            q += " ORDER BY created_at DESC"
+            rows = conn.execute(q, params).fetchall()
+            return [self._row_to_lease(dict(r)) for r in rows]
+
+    def expire_leases(self) -> list[Lease]:
+        """Sweep: transition all overdue active leases to 'expired'."""
+        now = datetime.now(timezone.utc)
+        expired: list[Lease] = []
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM leases WHERE status = 'active' AND expires_at <= ?",
+                (now.isoformat(),),
+            ).fetchall()
+            for r in rows:
+                conn.execute("UPDATE leases SET status = 'expired' WHERE id = ?", (r["id"],))
+                self._write_audit(conn, r["secret_id"], r["secret_name"], "lease_expired",
+                                  extra_meta={"lease_id": r["id"]})
+                expired.append(self._row_to_lease({**dict(r), "status": "expired"}))
+        return expired
+
+    # ---- Templates & vault-side rendering ----
+
+    _TEMPLATE_RE = re.compile(r"\{\{\s*secret\.([A-Za-z0-9_.\-]+)\s*\}\}")
+
+    def create_template(self, name: str, body: str, description: str = "") -> Template:
+        """Create a reusable template with {{secret.NAME}} placeholders."""
+        tid = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with self._get_conn() as conn:
+                conn.execute(
+                    """INSERT INTO templates (id, name, body, description, created_at,
+                       updated_at, last_rendered_at, render_count)
+                       VALUES (?, ?, ?, ?, ?, ?, NULL, 0)""",
+                    (tid, name, body, description, now, now),
+                )
+        except sqlite3.IntegrityError:
+            raise VaultError(f"Template '{name}' already exists")
+        return Template(id=tid, name=name, body=body, description=description,
+                        created_at=now, updated_at=now)
+
+    def get_template(self, name: str) -> Template:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM templates WHERE name = ?", (name,)).fetchone()
+            if not row:
+                raise VaultError(f"Template '{name}' not found")
+            return self._row_to_template(dict(row))
+
+    def list_templates(self) -> list[Template]:
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT * FROM templates ORDER BY name").fetchall()
+            return [self._row_to_template(dict(r)) for r in rows]
+
+    def update_template(self, name: str, body: Optional[str] = None,
+                        description: Optional[str] = None) -> Template:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM templates WHERE name = ?", (name,)).fetchone()
+            if not row:
+                raise VaultError(f"Template '{name}' not found")
+            now = datetime.now(timezone.utc).isoformat()
+            if body is not None:
+                conn.execute("UPDATE templates SET body = ?, updated_at = ? WHERE id = ?",
+                             (body, now, row["id"]))
+            if description is not None:
+                conn.execute("UPDATE templates SET description = ?, updated_at = ? WHERE id = ?",
+                             (description, now, row["id"]))
+            row2 = conn.execute("SELECT * FROM templates WHERE id = ?",
+                                (row["id"],)).fetchone()
+            return self._row_to_template(dict(row2))
+
+    def delete_template(self, name: str) -> bool:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM templates WHERE name = ?", (name,)).fetchone()
+            if not row:
+                raise VaultError(f"Template '{name}' not found")
+            conn.execute("DELETE FROM templates WHERE id = ?", (row["id"],))
+            self._write_audit(conn, "-", "-", "template_deleted",
+                              extra_meta={"template_name": name})
+            return True
+
+    def _resolve_secret_value(self, conn: sqlite3.Connection, name: str,
+                              allow_consumed: bool = False) -> Optional[str]:
+        """Fetch and decrypt a secret value by name; None if missing."""
+        row = conn.execute("SELECT * FROM secrets WHERE name = ?", (name,)).fetchone()
+        if not row:
+            return None
+        if row["status"] == SecretStatus.REVOKED.value:
+            return None
+        if row["status"] == SecretStatus.CONSUMED.value and not allow_consumed:
+            return None
+        return self._decrypt(row["encrypted_value"])
+
+    def render(self, text: Optional[str] = None, template_name: Optional[str] = None,
+               keep_placeholders: bool = False) -> RenderResult:
+        """Render {{secret.NAME}} placeholders vault-side.
+
+        Either pass ad-hoc ``text`` or reference a stored ``template_name``.
+        The secret values are substituted inside the vault and never logged.
+        Missing secrets are listed (and optionally left as placeholders).
+        """
+        if not text and not template_name:
+            raise VaultError("Provide either text or template_name to render")
+        with self._get_conn() as conn:
+            tname: Optional[str] = None
+            if template_name:
+                trow = conn.execute("SELECT * FROM templates WHERE name = ?",
+                                    (template_name,)).fetchone()
+                if not trow:
+                    raise VaultError(f"Template '{template_name}' not found")
+                text = trow["body"]
+                tname = trow["name"]
+            assert text is not None
+            used: list[str] = []
+            missing: list[str] = []
+
+            def _sub(m: re.Match) -> str:
+                sname = m.group(1)
+                val = self._resolve_secret_value(conn, sname)
+                if val is None:
+                    missing.append(sname)
+                    return m.group(0) if keep_placeholders else ""
+                used.append(sname)
+                return val
+
+            rendered = self._TEMPLATE_RE.sub(_sub, text)
+            now = datetime.now(timezone.utc).isoformat()
+            if tname:
+                conn.execute(
+                    "UPDATE templates SET last_rendered_at = ?, render_count = render_count + 1 WHERE name = ?",
+                    (now, tname),
+                )
+                self._write_audit(conn, "-", "-", "template_rendered",
+                                  extra_meta={"template_name": tname,
+                                              "secrets_used": used,
+                                              "missing": missing})
+            else:
+                self._write_audit(conn, "-", "-", "render",
+                                  extra_meta={"secrets_used": used, "missing": missing})
+            return RenderResult(rendered=rendered, template_name=tname,
+                                secrets_used=used, missing_secrets=missing)
+
+    # ---- Secret redaction ----
+
+    def redact(self, text: str, placeholder_template: str = "[REDACTED:{{name}}]") -> RedactionResult:
+        """Scan text for known secret VALUES and replace them with placeholders.
+
+        This is the safety net for zero-exposure workflows: before an agent
+        sends text to a model or third party, it can strip any secret values
+        that may have leaked into the text.
+        """
+        clean = text
+        found: list[str] = []
+        placeholders: dict[str, str] = {}
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT name, encrypted_value FROM secrets WHERE status IN ('active', 'rotated')"
+            ).fetchall()
+            for r in rows:
+                try:
+                    value = self._decrypt(r["encrypted_value"])
+                except Exception:
+                    continue
+                if value and value in clean:
+                    ph = placeholder_template.replace("{{name}}", r["name"])
+                    clean = clean.replace(value, ph)
+                    if r["name"] not in found:
+                        found.append(r["name"])
+                    placeholders[ph] = r["name"]
+            if found:
+                self._write_audit(conn, "-", "-", "redacted",
+                                  extra_meta={"found_secrets": found})
+        return RedactionResult(clean_text=clean, found_count=len(found),
+                               found_secrets=found, placeholders=placeholders)
+
 
     def _row_to_meta(self, row: dict) -> SecretMeta:
         return SecretMeta(
@@ -1026,6 +1516,7 @@ class Vault:
             expires_at=row.get("expires_at"),
             rotated_from=row.get("rotated_from"),
             rotation_count=row.get("rotation_count", 0),
+            read_once=bool(row.get("read_once", 0)),
         )
 
     def _row_to_policy(self, row: dict) -> AccessPolicy:

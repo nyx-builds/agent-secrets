@@ -350,6 +350,158 @@ TOOL_DEFINITIONS = [
             "required": ["backup"],
         },
     },
+    # ---- v0.3.0: Zero-Exposure Access ----
+    {
+        "name": "store_secret_read_once",
+        "description": "Store a secret that self-destructs after its first read. The value is cryptographically destroyed (ciphertext + version history overwritten) once consumed — perfect for one-time passwords, enrollment tokens, and recovery codes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Unique identifier for the secret"},
+                "value": {"type": "string", "description": "The secret value"},
+                "type": {"type": "string", "enum": [t.value for t in SecretType],
+                         "description": "Secret type"},
+                "description": {"type": "string", "description": "Human-readable description"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "expires_at": {"type": "string", "description": "ISO-8601 expiry timestamp"},
+            },
+            "required": ["name", "value"],
+        },
+    },
+    {
+        "name": "consume_secret",
+        "description": "Intentionally consume a read-once secret: return its value one final time and cryptographically destroy it (ciphertext + all versions overwritten). get_secret refuses read-once secrets to prevent accidental destruction — use this tool when destruction is the point (OTP check, token handoff, recovery code).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Name of the read-once secret to consume"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "grant_lease",
+        "description": "Grant a time-boxed, revocable lease token for a secret. The token (prefix 'asl_') is safe to pass through agent context: single-use by default, auto-expires, revocable independently of the secret. Zero-exposure alternative to get_secret.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "secret_name": {"type": "string", "description": "Secret to grant access to"},
+                "ttl_seconds": {"type": "integer", "default": 300,
+                                "description": "Lease lifetime in seconds (default 5 min)"},
+                "max_uses": {"type": "integer", "default": 1,
+                             "description": "How many times the token can be redeemed"},
+                "actor": {"type": "string", "default": "agent"},
+                "purpose": {"type": "string", "description": "Why this lease was granted (audited)"},
+            },
+            "required": ["secret_name"],
+        },
+    },
+    {
+        "name": "redeem_lease",
+        "description": "Redeem a lease token for the secret value. Enforces expiry, use limits, revocation, and underlying secret status. Returns the value only if the lease is still valid.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "token": {"type": "string", "description": "Lease token (asl_...)"},
+                "actor": {"type": "string", "default": "agent"},
+            },
+            "required": ["token"],
+        },
+    },
+    {
+        "name": "revoke_lease",
+        "description": "Revoke a lease immediately — the token becomes worthless even before its expiry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "token": {"type": "string"},
+                "actor": {"type": "string", "default": "agent"},
+            },
+            "required": ["token"],
+        },
+    },
+    {
+        "name": "extend_lease",
+        "description": "Renew an active lease — push its expiry out by add_seconds (default 300). Only active leases can be renewed; revoked/redeemed/expired leases are terminal. The new expiry is measured from the later of now/current expiry, so renewing never shortens a lease.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "token": {"type": "string", "description": "Lease token (asl_...)"},
+                "add_seconds": {"type": "integer", "default": 300,
+                                "description": "Seconds to add to the lease expiry"},
+                "actor": {"type": "string", "default": "agent"},
+            },
+            "required": ["token"],
+        },
+    },
+    {
+        "name": "list_leases",
+        "description": "List leases, optionally filtered by secret name and status (active/redeemed/expired/revoked). Tokens are never returned — only lease IDs and metadata.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "secret_name": {"type": "string"},
+                "status": {"type": "string", "enum": ["active", "redeemed", "expired", "revoked"]},
+            },
+        },
+    },
+    {
+        "name": "expire_leases",
+        "description": "Sweep all overdue active leases to 'expired'. Run periodically to clean up stale leases.",
+        "inputSchema": { "type": "object", "properties": {} },
+    },
+    {
+        "name": "render_template",
+        "description": "Render {{secret.NAME}} placeholders vault-side. Pass either ad-hoc 'text' or a stored 'template_name'. Secret values are substituted inside the vault and never appear in audit logs — agents get a fully-resolved artifact without raw values entering the model context.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Ad-hoc text with {{secret.NAME}} placeholders"},
+                "template_name": {"type": "string", "description": "Name of a stored template"},
+                "keep_placeholders": {"type": "boolean", "default": False,
+                                      "description": "Leave unresolved placeholders in place instead of removing them"},
+            },
+        },
+    },
+    {
+        "name": "redact_text",
+        "description": "Scan text for known secret values and replace them with [REDACTED:name] placeholders. Safety net before sending agent output to third parties — catches secret values that leaked into text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Text to scan"},
+                "placeholder_template": {"type": "string", "default": "[REDACTED:{{name}}]"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "create_template",
+        "description": "Create a reusable text template with {{secret.NAME}} placeholders (e.g. connection strings, config files, auth headers).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "body": {"type": "string", "description": "Template body with {{secret.NAME}} placeholders"},
+                "description": {"type": "string"},
+            },
+            "required": ["name", "body"],
+        },
+    },
+    {
+        "name": "list_templates",
+        "description": "List all stored templates with render counts.",
+        "inputSchema": { "type": "object", "properties": {} },
+    },
+    {
+        "name": "delete_template",
+        "description": "Delete a stored template.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
 ]
 
 
@@ -377,10 +529,30 @@ class SecretsMCPServer:
                     {"status": "stored", "secret": meta.model_dump(mode="json")}, indent=2)}]}
 
             elif name == "get_secret":
+                meta = self.engine.get_meta(arguments["name"])
+                if meta.read_once:
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "error": f"Secret '{meta.name}' is read-once: getting it via get_secret would destroy it. "
+                                 f"Use the consume_secret tool when you are ready to irreversibly consume the value.",
+                        "name": meta.name, "read_once": True, "status": meta.status.value,
+                        "hint": "call consume_secret with name='" + meta.name + "'",
+                    })}], "isError": True}
                 value, meta = self.engine.get(arguments["name"])
                 return {"content": [{"type": "text", "text": json.dumps({
                     "name": meta.name, "value": value, "type": meta.type.value,
                     "status": meta.status.value, "accessed_count": meta.accessed_count,
+                }, indent=2)}]}
+
+            elif name == "consume_secret":
+                value, meta = self.engine.get(arguments["name"])
+                if not meta.read_once:
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "error": f"Secret '{meta.name}' is not a read-once secret — use get_secret instead.",
+                    })}], "isError": True}
+                return {"content": [{"type": "text", "text": json.dumps({
+                    "name": meta.name, "value": value, "status": meta.status.value,
+                    "consumed": True,
+                    "note": "value has been cryptographically destroyed; further reads will fail",
                 }, indent=2)}]}
 
             elif name == "list_secrets":
@@ -611,6 +783,112 @@ class SecretsMCPServer:
                 )
                 return {"content": [{"type": "text", "text": json.dumps(
                     {"status": "restored", **summary}, indent=2)}]}
+
+            # ---- v0.3.0: Zero-Exposure Access ----
+
+            elif name == "store_secret_read_once":
+                meta = self.engine.store(
+                    arguments["name"], arguments["value"],
+                    type=arguments.get("type", "other"),
+                    description=arguments.get("description", ""),
+                    tags=arguments.get("tags"),
+                    expires_at=arguments.get("expires_at"),
+                    read_once=True,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"status": "stored_read_once", "secret": meta.model_dump(mode="json")},
+                    indent=2)}]}
+
+            elif name == "grant_lease":
+                lease = self.engine.grant_lease(
+                    arguments["secret_name"],
+                    ttl_seconds=arguments.get("ttl_seconds", 300),
+                    max_uses=arguments.get("max_uses", 1),
+                    actor=arguments.get("actor", "agent"),
+                    purpose=arguments.get("purpose", ""),
+                )
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"status": "granted", "lease": lease.model_dump(mode="json")},
+                    indent=2)}]}
+
+            elif name == "redeem_lease":
+                value, lease = self.engine.redeem_lease(
+                    arguments["token"], actor=arguments.get("actor", "agent"))
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"value": value,
+                     "lease": {k: v for k, v in lease.model_dump(mode="json").items()
+                               if k != "token"}}, indent=2)}]}
+
+            elif name == "revoke_lease":
+                lease = self.engine.revoke_lease(
+                    arguments["token"], actor=arguments.get("actor", "agent"))
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"status": "revoked",
+                     "lease": {k: v for k, v in lease.model_dump(mode="json").items()
+                               if k != "token"}}, indent=2)}]}
+
+            elif name == "extend_lease":
+                lease = self.engine.extend_lease(
+                    arguments["token"],
+                    add_seconds=arguments.get("add_seconds", 300),
+                    actor=arguments.get("actor", "agent"))
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"status": "extended",
+                     "lease": {k: v for k, v in lease.model_dump(mode="json").items()
+                               if k != "token"}}, indent=2)}]}
+
+            elif name == "list_leases":
+                leases = self.engine.list_leases(
+                    secret_name=arguments.get("secret_name"),
+                    status=arguments.get("status"),
+                )
+                return {"content": [{"type": "text", "text": json.dumps(
+                    [{k: v for k, v in l.model_dump(mode="json").items() if k != "token"}
+                     for l in leases], indent=2)}]}
+
+            elif name == "expire_leases":
+                expired = self.engine.expire_leases()
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"expired_count": len(expired),
+                     "leases": [{k: v for k, v in l.model_dump(mode="json").items()
+                                 if k != "token"} for l in expired]}, indent=2)}]}
+
+            elif name == "render_template":
+                result = self.engine.render(
+                    text=arguments.get("text"),
+                    template_name=arguments.get("template_name"),
+                    keep_placeholders=arguments.get("keep_placeholders", False),
+                )
+                return {"content": [{"type": "text", "text": json.dumps(
+                    result.model_dump(mode="json"), indent=2)}]}
+
+            elif name == "redact_text":
+                result = self.engine.redact(
+                    arguments["text"],
+                    placeholder_template=arguments.get(
+                        "placeholder_template", "[REDACTED:{{name}}]"),
+                )
+                return {"content": [{"type": "text", "text": json.dumps(
+                    result.model_dump(mode="json"), indent=2)}]}
+
+            elif name == "create_template":
+                template = self.engine.create_template(
+                    arguments["name"], arguments["body"],
+                    description=arguments.get("description", ""),
+                )
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"status": "created", "template": template.model_dump(mode="json")},
+                    indent=2)}]}
+
+            elif name == "list_templates":
+                templates = self.engine.list_templates()
+                return {"content": [{"type": "text", "text": json.dumps(
+                    [t.model_dump(mode="json") for t in templates], indent=2)}]}
+
+            elif name == "delete_template":
+                self.engine.delete_template(arguments["name"])
+                return {"content": [{"type": "text", "text": json.dumps(
+                    {"status": "deleted", "name": arguments["name"]})}]}
 
             else:
                 return {"content": [{"type": "text", "text": json.dumps(
